@@ -22,9 +22,14 @@ export interface SyncStat {
   isSymbolicLink(): boolean;
 }
 
-/** Subset of `@vercel/sandbox` used to copy the Paperclip workspace in and out. */
+/**
+ * Subset of `@vercel/sandbox` used to copy the Paperclip workspace in and out.
+ *
+ * `Sandbox.mkDir` creates a single level and returns "No such file or directory"
+ * when the parent is missing. Recursive creates go through `mkdir -p` on
+ * `runCommand`, which is also what the SDK's `fs.mkdir({ recursive: true })` does.
+ */
 export interface SyncSandbox {
-  mkDir(dir: string): Promise<void>;
   writeFiles(files: { path: string; content: Buffer; mode?: number }[]): Promise<void>;
   readFileToBuffer(file: { path: string }): Promise<Buffer | null>;
   runCommand(params: {
@@ -81,8 +86,29 @@ export function assertAbsolutePosix(value: string, label: string): string {
   return value;
 }
 
+/**
+ * Create a sandbox directory and any missing parents.
+ *
+ * `mkdir -p` is idempotent: an existing directory is success. Calling
+ * `Sandbox.mkDir` once per path is not, because that API does not create parents.
+ */
+export async function ensureRemoteDir(sandbox: SyncSandbox, dir: string, cache?: Set<string>): Promise<void> {
+  const normalized = path.posix.normalize(assertAbsolutePosix(dir, "remote directory"));
+  if (normalized === "/" || cache?.has(normalized)) return;
+  const result = await sandbox.runCommand({
+    cmd: "mkdir",
+    args: ["-p", normalized],
+  });
+  if (result.exitCode !== 0) {
+    const stderr = await result.stderr().catch(() => "");
+    throw new Error(`Failed to create sandbox directory ${normalized}: ${stderr}`.trim());
+  }
+  cache?.add(normalized);
+}
+
 export async function syncIn(sandbox: SyncSandbox, operations: PluginSyncOperation[]): Promise<PluginEnvironmentSyncResult> {
   const results: PluginEnvironmentSyncResult["operations"] = [];
+  const createdDirs = new Set<string>();
   for (const operation of operations) {
     let filesTransferred = 0;
     let bytesTransferred = 0;
@@ -90,7 +116,7 @@ export async function syncIn(sandbox: SyncSandbox, operations: PluginSyncOperati
       const targetPath = assertAbsolutePosix(mapping.targetPath, "sync target");
       if (mapping.kind === "file") {
         const bytes = await readFile(mapping.sourcePath);
-        await sandbox.mkDir(path.posix.dirname(targetPath));
+        await ensureRemoteDir(sandbox, path.posix.dirname(targetPath), createdDirs);
         await sandbox.writeFiles([{ path: targetPath, content: bytes, mode: mapping.mode }]);
         filesTransferred += 1;
         bytesTransferred += bytes.byteLength;
@@ -102,6 +128,7 @@ export async function syncIn(sandbox: SyncSandbox, operations: PluginSyncOperati
           mapping.exclude,
           mapping.followSymlinks === true,
           mapping.mode,
+          createdDirs,
         );
         filesTransferred += copied.files;
         bytesTransferred += copied.bytes;
@@ -132,6 +159,7 @@ async function copyHostDirectory(
   exclude: string[] | undefined,
   followSymlinks: boolean,
   mode: number | undefined,
+  createdDirs: Set<string>,
 ): Promise<{ files: number; bytes: number }> {
   const pending: { relative: string; source: string }[] = [];
   const links: { relative: string; target: string }[] = [];
@@ -156,12 +184,12 @@ async function copyHostDirectory(
     }
   }
   await walk(sourceRoot, "");
-  await sandbox.mkDir(targetRoot);
+  await ensureRemoteDir(sandbox, targetRoot, createdDirs);
   let files = 0;
   let bytes = 0;
   for (const link of links) {
     const target = path.posix.join(targetRoot, link.relative.split(path.sep).join("/"));
-    await sandbox.mkDir(path.posix.dirname(target));
+    await ensureRemoteDir(sandbox, path.posix.dirname(target), createdDirs);
     const result = await sandbox.runCommand({
       cmd: "ln",
       args: ["-sfn", link.target, target],
@@ -178,7 +206,7 @@ async function copyHostDirectory(
     for (const file of chunk) {
       const content = await readFile(file.source);
       const target = path.posix.join(targetRoot, file.relative.split(path.sep).join("/"));
-      await sandbox.mkDir(path.posix.dirname(target));
+      await ensureRemoteDir(sandbox, path.posix.dirname(target), createdDirs);
       payload.push({ path: target, content, mode });
       bytes += content.byteLength;
       files += 1;
@@ -265,6 +293,7 @@ async function copySandboxDirectory(
 }
 
 async function writeHostSymlink(targetPath: string, linkTarget: string): Promise<void> {
+  // Host mkdir is already recursive. Sandbox copy-back never calls Sandbox.mkDir.
   await mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
   await rm(targetPath, { force: true });
   await symlink(linkTarget, targetPath);
@@ -272,6 +301,8 @@ async function writeHostSymlink(targetPath: string, linkTarget: string): Promise
 
 async function writeHostFile(targetPath: string, content: Buffer, mode: number | undefined): Promise<void> {
   const fileMode = mode ?? 0o600;
+  // Recursive on purpose: copy-back targets such as workspace/src/pkg/file are
+  // several levels below a directory that does not exist on the host yet.
   await mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
   const tempPath = path.join(
     path.dirname(targetPath),
