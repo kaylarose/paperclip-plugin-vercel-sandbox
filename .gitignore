@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+*.log
+*.tsbuildinfo
+
+# Local secrets. Never commit environment files.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+.vercel
