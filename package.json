@@ -1,0 +1,61 @@
+{
+  "name": "@paperclipai/plugin-vercel-sandbox",
+  "version": "0.1.0",
+  "description": "Paperclip sandbox provider plugin that runs agent work in Vercel Sandbox Firecracker microVMs",
+  "license": "MIT",
+  "homepage": "https://github.com/kaylarose/paperclip-plugin-vercel-sandbox",
+  "bugs": {
+    "url": "https://github.com/kaylarose/paperclip-plugin-vercel-sandbox/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kaylarose/paperclip-plugin-vercel-sandbox"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "paperclipPlugin": {
+    "manifest": "./dist/manifest.js",
+    "worker": "./dist/worker.js"
+  },
+  "keywords": [
+    "paperclip",
+    "plugin",
+    "sandbox",
+    "vercel"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run --config vitest.config.ts",
+    "secrets-check": "node scripts/secrets-hygiene.mjs",
+    "ci": "npm run secrets-check && npm run lint && npm run typecheck && npm run test && npm run build"
+  },
+  "dependencies": {
+    "@paperclipai/plugin-sdk": "2026.1012.0",
+    "@vercel/sandbox": "^3.8.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.36.0",
+    "@types/node": "^24.0.0",
+    "globals": "^15.15.0",
+    "eslint": "^9.36.0",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "^8.44.0",
+    "vitest": "^3.2.4"
+  },
+  "engines": {
+    "node": ">=24.11.0"
+  }
+}
