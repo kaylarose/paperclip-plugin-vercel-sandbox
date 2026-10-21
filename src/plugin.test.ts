@@ -57,7 +57,9 @@ function createMockSandbox(name: string): MockSandbox {
     runCommand: vi.fn(async () => finished()),
     writeFiles: vi.fn(async () => undefined),
     readFileToBuffer: vi.fn(async () => Buffer.from("from-sandbox")),
-    mkDir: vi.fn(async () => undefined),
+    mkDir: vi.fn(async (dir: string) => {
+      throw new Error(`error creating directory: No such file or directory (${dir})`);
+    }),
     currentSession: () => ({ sessionId: `session-${name}` }),
     fs: {
       readdir: vi.fn(async () => []),
@@ -492,5 +494,79 @@ describe("Vercel sandbox provider", () => {
     } finally {
       await rm(host, { recursive: true, force: true });
     }
+  });
+
+  it("syncs nested workspace and runtime paths with mkdir -p", async () => {
+    const lease = await acquire();
+    const sandbox = live.get(lease!.providerLeaseId!)!;
+    const host = await mkdtemp(path.join(tmpdir(), "vercel-nested-plugin-"));
+    try {
+      const source = path.join(host, "runtime.sh");
+      await writeFile(source, "echo nested");
+      const uploaded = await plugin.definition.onEnvironmentSyncIn?.({
+        driverKey: "vercel",
+        companyId: "company-1",
+        environmentId: "env-1",
+        config: baseConfig(),
+        lease: lease!,
+        operations: [{
+          operationId: "nested",
+          files: [{
+            sourcePath: source,
+            targetPath: "/vercel/sandbox/paperclip-workspace/.paperclip/runtime/node/bin/runtime.sh",
+            kind: "file",
+            mode: 0o755,
+          }],
+        }],
+      });
+      expect(uploaded?.operations[0]?.filesTransferred).toBe(1);
+      expect(sandbox.mkDir).not.toHaveBeenCalled();
+      expect(sandbox.runCommand.mock.calls.map((call) => call[0]).some((params) =>
+        params.cmd === "mkdir"
+        && params.args?.[0] === "-p"
+        && params.args?.[1] === "/vercel/sandbox/paperclip-workspace/.paperclip/runtime/node/bin",
+      )).toBe(true);
+
+      const target = path.join(host, "back", "src", "pkg", "result.txt");
+      const downloaded = await plugin.definition.onEnvironmentSyncOut?.({
+        driverKey: "vercel",
+        companyId: "company-1",
+        environmentId: "env-1",
+        config: baseConfig(),
+        lease: lease!,
+        operations: [{
+          operationId: "nested-out",
+          files: [{
+            sourcePath: "/vercel/sandbox/paperclip-workspace/src/pkg/result.txt",
+            targetPath: target,
+            kind: "file",
+          }],
+        }],
+      });
+      expect(downloaded?.operations[0]?.filesTransferred).toBe(1);
+      expect(await readFile(target, "utf8")).toBe("from-sandbox");
+      expect(sandbox.mkDir).not.toHaveBeenCalled();
+    } finally {
+      await rm(host, { recursive: true, force: true });
+    }
+  });
+
+  it("runs the queue_v1 bridge mkdir -p through the shell and not sandbox.mkDir", async () => {
+    const lease = await acquire();
+    const sandbox = live.get(lease!.providerLeaseId!)!;
+    const queueScript = "mkdir -p /tmp/paperclip-bridge/queue/requests /tmp/paperclip-bridge/queue/responses /tmp/paperclip-bridge/queue/logs";
+    const result = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "vercel",
+      companyId: "company-1",
+      environmentId: "env-1",
+      config: baseConfig(),
+      lease: lease!,
+      command: "bash",
+      args: ["-c", queueScript],
+    });
+    expect(result?.exitCode).toBe(0);
+    expect(sandbox.mkDir).not.toHaveBeenCalled();
+    const script = sandbox.runCommand.mock.calls.map((call) => call[0]).find((params) => params.cmd === "bash")?.args?.join("\n") ?? "";
+    expect(script).toContain(queueScript);
   });
 });
