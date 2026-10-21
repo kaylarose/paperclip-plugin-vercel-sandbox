@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { Readable } from "node:stream";
 import { Sandbox } from "@vercel/sandbox";
 import { definePlugin } from "@paperclipai/plugin-sdk";
 import type {
@@ -9,7 +10,7 @@ import type {
   PluginEnvironmentTerminationReceipt,
   PluginLogger,
 } from "@paperclipai/plugin-sdk";
-import { buildLoginShellScript, sanitizeCommandEnv } from "./command.js";
+import { buildLoginShellScript, isBridgeExecution, sanitizeCommandEnv } from "./command.js";
 import { requireRuntimeConfig, parseDriverConfig, type VercelDriverConfig } from "./config.js";
 import { REMOTE_CWD } from "./constants.js";
 import { syncIn, syncOut, type SyncSandbox } from "./file-sync.js";
@@ -212,6 +213,13 @@ function leaseFor(sandbox: Sandbox, config: VercelDriverConfig, clock: RunClock,
   };
 }
 
+/** A bridge exec slower than this is logged as a warning. The host's 10s budget is not ours to raise. */
+const BRIDGE_SLOW_COMMAND_MS = 2_000;
+
+function bridgeStdin(body: string): Readable {
+  return Readable.from([Buffer.from(body, "utf8")]);
+}
+
 function exceededResult(sandboxId: string, runLimitMs: number): PluginEnvironmentExecuteResult {
   return {
     exitCode: null,
@@ -409,32 +417,62 @@ const plugin = definePlugin({
     const budget = Math.min(requested, remaining);
     const boundByRunLimit = budget >= remaining - 1;
     const commandEnv = sanitizeCommandEnv(params.env);
+    const bridge = isBridgeExecution(commandEnv);
+    // queue_v1 bridge commands are short file operations. Paperclip gives the
+    // whole read/forward/write about 10s. Skip login profiles, and pipe stdin
+    // on the same runCommand. A staged stdin file would add a write plus a
+    // later rm, two extra Vercel API calls inside that budget.
     let stdinPath: string | null = null;
+    let stdin: Readable | undefined;
     if (params.stdin != null) {
-      stdinPath = `/tmp/paperclip-stdin-${randomUUID()}`;
-      await record.sandbox.writeFiles([{ path: stdinPath, content: Buffer.from(params.stdin), mode: 0o600 }]);
+      if (bridge) {
+        stdin = bridgeStdin(params.stdin);
+      } else {
+        stdinPath = `/tmp/paperclip-stdin-${randomUUID()}`;
+        await record.sandbox.writeFiles([{ path: stdinPath, content: Buffer.from(params.stdin), mode: 0o600 }]);
+      }
     }
-    const script = buildLoginShellScript({
-      command: params.command,
-      args: params.args ?? [],
-      stdinPath,
-    });
+    const script = bridge
+      ? null
+      : buildLoginShellScript({
+          command: params.command,
+          args: params.args ?? [],
+          stdinPath,
+        });
+    const startedAt = Date.now();
+    const logBridge = (outcome: { exitCode: number | null; timedOut: boolean }): void => {
+      const durationMs = Date.now() - startedAt;
+      const meta = {
+        sandboxId: record.sandbox.name,
+        command: params.command,
+        durationMs,
+        exitCode: outcome.exitCode,
+        timedOut: outcome.timedOut,
+        channel: "bridge",
+      };
+      const level = outcome.timedOut || durationMs >= BRIDGE_SLOW_COMMAND_MS ? "warn" : "info";
+      log(level, "Vercel sandbox bridge command", meta, secrets);
+    };
     try {
       const result = await record.sandbox.runCommand({
-        cmd: "bash",
-        args: ["-c", script],
+        cmd: bridge ? params.command : "bash",
+        args: bridge ? (params.args ?? []) : ["-c", script ?? ""],
         cwd: params.cwd || REMOTE_CWD,
         env: commandEnv,
+        ...(stdin ? { stdin } : {}),
         timeoutMs: budget,
       });
       const output = await commandOutput(result, secrets);
+      if (bridge) logBridge({ exitCode: result.exitCode, timedOut: false });
       return { exitCode: result.exitCode, timedOut: false, stdout: output.stdout, stderr: output.stderr };
     } catch (error) {
       if (isTimeoutError(error) && (boundByRunLimit || remainingRunMs(record.clock, Date.now()) <= 1_000)) {
+        if (bridge) logBridge({ exitCode: null, timedOut: true });
         await stopSandbox(record.sandbox.name, config, "run_limit").catch(() => undefined);
         return exceededResult(record.sandbox.name, record.clock.runLimitMs);
       }
       if (isTimeoutError(error)) {
+        if (bridge) logBridge({ exitCode: null, timedOut: true });
         return {
           exitCode: null,
           timedOut: true,
@@ -442,6 +480,7 @@ const plugin = definePlugin({
           stderr: `${redactError(error, secrets).message}\n`,
         };
       }
+      if (bridge) logBridge({ exitCode: null, timedOut: false });
       throw redactError(error, secrets);
     } finally {
       if (stdinPath) {

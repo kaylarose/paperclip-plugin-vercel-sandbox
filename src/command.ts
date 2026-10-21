@@ -6,6 +6,14 @@ export function isValidShellEnvKey(value: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(value);
 }
 
+/** Set by Paperclip on queue_v1 bridge control commands. Not set on the agent command. */
+export const BRIDGE_EXEC_CHANNEL_ENV = "PAPERCLIP_SANDBOX_EXEC_CHANNEL";
+export const BRIDGE_EXEC_CHANNEL = "bridge";
+
+export function isBridgeExecution(env: Record<string, string> | undefined): boolean {
+  return env?.[BRIDGE_EXEC_CHANNEL_ENV] === BRIDGE_EXEC_CHANNEL;
+}
+
 /**
  * Run the command after login profiles so a custom image can put agent CLIs on PATH.
  * Secret values are not interpolated into the script. Pass them on `runCommand`'s

@@ -551,10 +551,12 @@ describe("Vercel sandbox provider", () => {
     }
   });
 
-  it("runs the queue_v1 bridge mkdir -p through the shell and not sandbox.mkDir", async () => {
+  it("runs queue_v1 bridge commands directly and pipes stdin on the same call", async () => {
     const lease = await acquire();
     const sandbox = live.get(lease!.providerLeaseId!)!;
-    const queueScript = "mkdir -p /tmp/paperclip-bridge/queue/requests /tmp/paperclip-bridge/queue/responses /tmp/paperclip-bridge/queue/logs";
+    const marker = "bridge-marker-do-not-log";
+    const stdinBody = `{"wrote":true,"marker":"${marker}"}\n`;
+    const queueScript = `mkdir -p /tmp/paperclip-bridge/queue/requests && cat > /tmp/paperclip-bridge/queue/${marker}.tmp`;
     const result = await plugin.definition.onEnvironmentExecute?.({
       driverKey: "vercel",
       companyId: "company-1",
@@ -563,10 +565,101 @@ describe("Vercel sandbox provider", () => {
       lease: lease!,
       command: "bash",
       args: ["-c", queueScript],
+      env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" },
+      stdin: stdinBody,
+      timeoutMs: 10_000,
     });
     expect(result?.exitCode).toBe(0);
     expect(sandbox.mkDir).not.toHaveBeenCalled();
-    const script = sandbox.runCommand.mock.calls.map((call) => call[0]).find((params) => params.cmd === "bash")?.args?.join("\n") ?? "";
-    expect(script).toContain(queueScript);
+    expect(sandbox.writeFiles).not.toHaveBeenCalled();
+    const bridgeCall = sandbox.runCommand.mock.calls.map((call) => call[0]).find((params) => params.cmd === "bash");
+    expect(bridgeCall.args).toEqual(["-c", queueScript]);
+    expect(bridgeCall.env).toEqual({ PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" });
+    expect(bridgeCall.timeoutMs).toBe(10_000);
+    expect(bridgeCall.stdin).toBeDefined();
+    const streamed = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      bridgeCall.stdin.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      bridgeCall.stdin.on("end", () => resolve(Buffer.concat(chunks)));
+      bridgeCall.stdin.on("error", reject);
+    });
+    expect(streamed.toString("utf8")).toBe(stdinBody);
+    expect(sandbox.runCommand.mock.calls.some((call) => call[0].cmd === "rm")).toBe(false);
+    expect(logText()).toContain(sandbox.name);
+    expect(logText()).toContain("Vercel sandbox bridge command");
+    expect(logText()).not.toContain(marker);
+    expect(logText()).not.toContain(TOKEN);
+  });
+
+  it("keeps the login shell for agent commands and a staged stdin file", async () => {
+    const lease = await acquire();
+    const sandbox = live.get(lease!.providerLeaseId!)!;
+    await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "vercel",
+      companyId: "company-1",
+      environmentId: "env-1",
+      config: baseConfig(),
+      lease: lease!,
+      command: "claude",
+      args: ["--version"],
+      stdin: "prompt",
+    });
+    const agentCall = sandbox.runCommand.mock.calls.map((call) => call[0]).find((params) => params.cmd === "bash");
+    expect(agentCall.args.join("\n")).toContain("/etc/profile");
+    expect(agentCall.args.join("\n")).toContain("claude");
+    expect(agentCall.stdin).toBeUndefined();
+    expect(sandbox.writeFiles).toHaveBeenCalled();
+    expect(logText()).not.toContain("Vercel sandbox bridge command");
+  });
+
+  it("logs a slow bridge command and does not stop the sandbox when that command times out", async () => {
+    const start = 1_700_000_000_000;
+    const lease = await acquire(baseConfig(), start);
+    const sandbox = live.get(lease!.providerLeaseId!)!;
+    let clock = start;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    sandbox.runCommand.mockImplementation(async (params: { cmd: string }) => {
+      if (params.cmd === "bash") {
+        clock += 2_500;
+        return finished("ok");
+      }
+      return finished();
+    });
+    await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "vercel",
+      companyId: "company-1",
+      environmentId: "env-1",
+      config: baseConfig(),
+      lease: lease!,
+      command: "bash",
+      args: ["-c", "wc -c < /tmp/paperclip-bridge/queue/requests/one.json"],
+      env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" },
+      timeoutMs: 10_000,
+    });
+    expect(logText()).toContain("\"durationMs\":2500");
+    expect(logs.some((entry) => entry.level === "warn" && entry.message === "Vercel sandbox bridge command")).toBe(true);
+    expect(sandbox.stop).not.toHaveBeenCalled();
+
+    sandbox.runCommand.mockImplementation(async (params: { cmd: string }) => {
+      if (params.cmd === "bash") {
+        throw Object.assign(new Error("command timed out"), { name: "TimeoutError" });
+      }
+      return finished();
+    });
+    const timedOut = await plugin.definition.onEnvironmentExecute?.({
+      driverKey: "vercel",
+      companyId: "company-1",
+      environmentId: "env-1",
+      config: baseConfig(),
+      lease: lease!,
+      command: "bash",
+      args: ["-c", "base64 < /tmp/paperclip-bridge/queue/requests/one.json"],
+      env: { PAPERCLIP_SANDBOX_EXEC_CHANNEL: "bridge" },
+      timeoutMs: 10_000,
+    });
+    expect(timedOut?.timedOut).toBe(true);
+    expect(timedOut?.stderr).not.toMatch(/hard limit/);
+    expect(sandbox.stop).not.toHaveBeenCalled();
+    expect(logText()).not.toContain("one.json");
   });
 });

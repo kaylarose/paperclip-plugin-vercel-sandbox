@@ -83,6 +83,29 @@ Two transports exist in that version:
 
 `queue_v1` is why a private Tailscale HTTPS URL does not have to be reachable from the microVM for Paperclip API callbacks. The sandbox talks to the bridge on its own loopback, and the Paperclip host, which is already on the tailnet, talks to itself.
 
+### Why a callback can fail in about 10 seconds
+
+The `409` / `Sandbox callback bridge process request <id>.json timed out after 10000ms` error is Paperclip's deadline, not this plugin's. In `packages/adapter-utils/src/sandbox-callback-bridge.ts` at tag `v2026.1012.0`, `DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS` is `10000`. `startSandboxCallbackBridgeWorker` in `execution-target.ts` does not pass `iterationTimeoutMs`, so every queue_v1 request uses that default. The in-sandbox client waits 30 seconds (`PAPERCLIP_BRIDGE_RESPONSE_TIMEOUT_MS`). The host fails the request first and marks the outcome `indeterminate` when the Paperclip API call may already have started. A comment can exist even though the agent saw a failure. This plugin must not retry that command: a second attempt can post the comment twice.
+
+One callback is several sandbox commands, one after another: list the queue, `wc` the request, `base64` it, write the response, remove the request. Each command is a Vercel `runCommand` API round trip. Five round trips inside 10 seconds is tight, and it gets tighter when run-log tailing (Paperclip sandbox setting `streamRunLogs`, default on) is also executing commands. That matches an intermittent failure: the same route works when the API is fast and fails when it is not.
+
+What this plugin does about it:
+
+- Bridge commands are recognized by `PAPERCLIP_SANDBOX_EXEC_CHANNEL=bridge`, which Paperclip sets on those execs. They run as the host sent them. They do not source login profiles.
+- Response bodies are piped as stdin on that same `runCommand`. The plugin does not stage a temp file and does not spend a second call deleting it.
+- Each bridge command logs the sandbox id, the executable name, the duration, the exit code, and whether it timed out. A command that takes 2 seconds or more, or times out, is a warning. The log does not include the script, stdin, or environment values.
+- The plugin cannot raise the 10 second deadline. `timeoutMs` on the environment is the run limit and the per-command cap Paperclip already clamps to 30 seconds (`MAX_BRIDGE_CONTROL_COMMAND_TIMEOUT_MS`). It is not the iteration budget.
+
+Smallest upstream change, in Paperclip `v2026.1012.0`: at the `startSandboxCallbackBridgeWorker({...})` call in `packages/adapter-utils/src/execution-target.ts`, pass `iterationTimeoutMs: 20_000`. Twenty seconds still finishes before the in-sandbox 30 second client deadline, and it leaves room for several Vercel API round trips plus the local Paperclip API call. Do not set it to 30 seconds. The alternative one-line change is raising `DEFAULT_BRIDGE_ITERATION_TIMEOUT_MS` from `10000` to `20000` in `sandbox-callback-bridge.ts`. Either change is in Paperclip, not in this package.
+
+Until that ships, set the sandbox environment's `streamRunLogs` to `false` if callbacks time out. That turns off the extra log-tail commands. Live logs then arrive at the end of the run. This is a Paperclip sandbox setting, not a Vercel provider field.
+
+### MCP servers and Tailscale
+
+MCP servers configured on the agent run inside the sandbox. With `joinTailscale` left off, the microVM has no route to the tailnet. A server whose URL is the Paperclip Tailscale hostname fails with `ENOTFOUND`. That is separate from Paperclip API comments and status updates, which use the loopback bridge above.
+
+To reach a tailnet MCP server, set `joinTailscale` and supply an ephemeral tagged auth key. Kernel Tailscale was not verified on a live Vercel microVM. The other options are an MCP URL the public internet can resolve, or leaving that MCP server off this environment. Turning on Tailscale does not change the 10 second bridge deadline.
+
 `joinTailscale` is a separate, optional path for anything else on the tailnet (a private git host, an internal API). When it is on, the plugin installs Tailscale if `tailscale` is missing, starts `tailscaled` when the socket is absent, and runs `tailscale up --ephemeral` with the tags from config. The auth key is passed only as `TS_AUTHKEY` on that command. It is not written into the script, the sandbox create environment, or logs.
 
 That join uses kernel networking. Userspace networking (`--tun=userspace-networking`) is not used, because it does not give ordinary processes a route to the tailnet. Whether a Vercel Sandbox microVM exposes `/dev/net/tun` was **not** verified against a live VM. If the join fails, acquire fails and the sandbox is stopped.
